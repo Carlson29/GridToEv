@@ -6,6 +6,7 @@ from typing import Any, Mapping
 import joblib
 import numpy as np
 import pandas as pd
+from threadpoolctl import ThreadpoolController
 
 from .constants import (
     DEFAULT_DATASET_PATH,
@@ -29,6 +30,7 @@ class PredictionService:
         self.dataset_path = Path(dataset_path).resolve() if dataset_path else None
         self.bundle: dict[str, Any] | None = None
         self.dataset: pd.DataFrame | None = None
+        self._thread_pools: ThreadpoolController | None = None
 
     @property
     def loaded(self) -> bool:
@@ -50,6 +52,7 @@ class PredictionService:
         if not required_keys.issubset(bundle):
             raise ValueError("Model bundle is missing required keys")
         self.bundle = bundle
+        self._thread_pools = ThreadpoolController()
 
         if self.dataset_path is not None:
             if not self.dataset_path.exists():
@@ -92,6 +95,19 @@ class PredictionService:
             raise RuntimeError("Prediction service is not loaded")
         return self.bundle
 
+    def _predict_single_threaded(self, *args: Any) -> dict[str, Any]:
+        """Predict one row without scikit-learn's OpenMP threads.
+
+        By default scikit-learn shares every tree out across all CPU cores. That helps
+        with large tables, but for a single row starting the threads costs more than the
+        work itself, and concurrent requests fight over the same cores.
+        See loadtest/README.md for measurements.
+        """
+        self._ensure_loaded()
+        assert self._thread_pools is not None
+        with self._thread_pools.limit(limits=1, user_api="openmp"):
+            return self._predict_frame(*args)
+
     def _predict_frame(
         self,
         frame: pd.DataFrame,
@@ -102,7 +118,9 @@ class PredictionService:
         bundle = self._ensure_loaded()
         models = bundle["models"]
         columns = bundle["feature_columns"]
-        X = frame.reindex(columns=columns)
+        # Convert once to a single float block, so the seven models below do not each
+        # repeat the conversion from mixed column types.
+        X = frame.reindex(columns=columns).astype("float64")
 
         probability = float(models["event_classifier"].predict_proba(X)[0, 1])
         latest_observed = max(
@@ -212,7 +230,7 @@ class PredictionService:
             raise KeyError(
                 f"No dataset row for {timestamp.isoformat()} at {forecast_horizon_minutes} minutes"
             )
-        return self._predict_frame(
+        return self._predict_single_threaded(
             matches.iloc[[0]],
             flexible_load_capacity_mw,
             timestamp,
@@ -266,7 +284,7 @@ class PredictionService:
             timestamp = timestamp.tz_localize("UTC")
         else:
             timestamp = timestamp.tz_convert("UTC")
-        return self._predict_frame(
+        return self._predict_single_threaded(
             frame,
             flexible_load_capacity_mw,
             timestamp,
